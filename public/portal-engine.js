@@ -377,6 +377,7 @@ function searchFilterBar(module, filterDefs, extraHtml){
       `).join('')}
       ${extraHtml||''}
       <button class="btn-ghost" onclick="svExportCsv('${module}')" style="font-size:12px;">⬇ Export CSV</button>
+      ${svImportSchemas()[module] ? `<button class="btn-ghost" onclick="openImportCsv('${module}')" style="font-size:12px;">⬆ Import CSV</button>` : ''}
     </div>
   `;
 }
@@ -1413,7 +1414,7 @@ function openRevenueDrilldown(id){
         <span>Payment Tiers · formula-driven</span>
         <button class="add-row-btn" onclick="addRevenueTier('${rv.id}')">+ Add tier</button>
       </div>
-      <div class="panel" style="margin-bottom:16px;">
+      <div class="panel" style="margin-bottom:16px;overflow-x:auto;">
         <table>
           <thead><tr><th>Tier</th><th>% of Total</th><th>Expected</th><th>Raised?</th><th>Date Raised</th><th>Amount Raised</th><th>Status</th><th>Remarks</th><th></th></tr></thead>
           <tbody>
@@ -1432,9 +1433,9 @@ function openRevenueDrilldown(id){
                   </select>
                 </td>
                 <td contenteditable="true" onblur="updateTierField('${rv.id}','${tier.id}','remarks',this.textContent)">${tier.remarks||''}</td>
-                <td style="white-space:nowrap;">
+                <td style="white-space:nowrap;position:sticky;right:0;background:var(--bg-panel);">
                   <button class="icon-btn" title="Edit tier" onclick="editRevenueTier('${rv.id}','${tier.id}')">${ICONS.edit}</button>
-                  <button class="icon-btn btn-danger" title="Remove tier" onclick="deleteRevenueTier('${rv.id}','${tier.id}')">${ICONS.trash}</button>
+                  <button class="icon-btn btn-danger" title="Delete tier" onclick="deleteRevenueTier('${rv.id}','${tier.id}')">${ICONS.trash}</button>
                 </td>
               </tr>`;
             }).join('') || `<tr><td colspan="9" style="color:var(--text-low);">No payment tiers yet — add one to start tracking collections.</td></tr>`}
@@ -2114,6 +2115,14 @@ function svRenderField(f){
       const ol = typeof o==='object' ? o.label : o;
       return `<option value="${svEscape(ov)}" ${String(val)===String(ov)?'selected':''}>${svEscape(ol)}</option>`;
     }).join('')}</select>`;
+  } else if(f.type==='multiselect'){
+    const selected = (Array.isArray(val) ? val : []).map(String);
+    const opts = f.options||[];
+    control = `<div id="${id}" class="sv-multiselect">${opts.map(o=>{
+      const ov = typeof o==='object' ? o.value : o;
+      const ol = typeof o==='object' ? o.label : o;
+      return `<label><input type="checkbox" value="${svEscape(ov)}" ${selected.includes(String(ov))?'checked':''}> ${svEscape(ol)}</label>`;
+    }).join('') || `<div style="color:var(--text-low);font-size:12px;">${svEscape(f.emptyText||'No options available')}</div>`}</div>`;
   } else if(f.type==='textarea'){
     control = `<textarea id="${id}" rows="3" placeholder="${svEscape(f.placeholder||'')}">${svEscape(val)}</textarea>`;
   } else if(f.type==='checkbox'){
@@ -2159,6 +2168,11 @@ const SV_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i;
 
 function svValidateField(f, raw){
   if(f.type==='checkbox') return {value: !!raw};
+  if(f.type==='multiselect'){
+    const list = Array.isArray(raw) ? raw : [];
+    if(f.required && !list.length) return {error: f.label + ' is required'};
+    return {value: list};
+  }
   let value = typeof raw==='string' ? raw.trim() : raw;
   if(f.required && (value==='' || value==null)) return {error: f.label + ' is required'};
   if(value==='' || value==null) return {value: f.type==='number' ? 0 : ''};
@@ -2188,7 +2202,9 @@ function submitEntityForm(){
     const errEl = document.getElementById('svf-' + f.key + '-err');
     if(errEl) errEl.textContent = '';
     if(!el) return;
-    const raw = f.type==='checkbox' ? el.checked : el.value;
+    const raw = f.type==='checkbox' ? el.checked
+      : f.type==='multiselect' ? Array.from(el.querySelectorAll('input[type=checkbox]:checked')).map(cb=>cb.value)
+      : el.value;
     const res = svValidateField(f, raw);
     if(res.error){
       if(errEl) errEl.textContent = res.error;
@@ -2388,9 +2404,9 @@ function openTeamForm(member){
       {key:'name', label:'Full name', required:true, value:editing?member.name:''},
       {key:'title', label:'Title / role', required:true, placeholder:'e.g. Web Developer', value:editing?member.title:''},
       {key:'email', label:'Email', type:'email', required:true, placeholder:'name@svdigital.ae', value:editing?member.email:''},
-      {key:'projects', label:'Assigned projects', type:'select',
-        options:[{value:'',label:'— none —'}].concat(STATE.projects.map(p=>p.name)),
-        value: editing ? (member.projects||[])[0] || '' : ''},
+      {key:'projects', label:'Assigned projects', type:'multiselect',
+        options: STATE.projects.map(p=>p.name), emptyText:'No projects yet',
+        value: editing ? (member.projects||[]) : []},
     ],
     validate: (v)=>{
       const clash = STATE.team.find(t=>t.email.toLowerCase()===String(v.email).toLowerCase() && (!editing || t.id!==member.id));
@@ -2399,18 +2415,28 @@ function openTeamForm(member){
     onSubmit: async (v)=>{
       if(editing){
         const before = JSON.parse(JSON.stringify(member));
+        // Keep project lists outside this form's options (e.g. legacy names) untouched.
+        const known = STATE.projects.map(p=>p.name);
+        const kept = (member.projects||[]).filter(pr=>!known.includes(pr));
         member.name = v.name; member.title = v.title; member.email = v.email;
-        if(v.projects && !(member.projects||[]).includes(v.projects)){
-          member.projects = (member.projects||[]).concat([v.projects]);
-        }
+        member.projects = kept.concat(v.projects);
+        syncProjectTeams(before.name, v.name, v.projects);
         const detail = summarizeFieldChanges(before, member) || 'Updated team member fields';
-        await svSave('team', 'Team member updated', `Updated team member ${v.name}: ${detail}`);
+        await svSave(['team','projects'], 'Team member updated', `Updated team member ${v.name}: ${detail}`);
       } else {
-        STATE.team.push({id:uid('tm'), name:v.name, title:v.title, email:v.email, projects: v.projects?[v.projects]:[]});
-        await svSave('team', 'Team member added', `Added team member ${v.name}`);
+        STATE.team.push({id:uid('tm'), name:v.name, title:v.title, email:v.email, projects: v.projects.slice()});
+        syncProjectTeams(v.name, v.name, v.projects);
+        await svSave(['team','projects'], 'Team member added', `Added team member ${v.name}`);
       }
       renderTeam();
     },
+  });
+}
+// Mirror a member's assigned projects onto each project's team list.
+function syncProjectTeams(oldName, newName, projectNames){
+  STATE.projects.forEach(p=>{
+    p.team = (p.team||[]).filter(n=>n!==oldName && n!==newName);
+    if(projectNames.includes(p.name)) p.team.push(newName);
   });
 }
 function addTeamMember(){ openTeamForm(null); }
@@ -2982,6 +3008,330 @@ function svExportCsv(module){
   setTimeout(()=>{ URL.revokeObjectURL(a.href); a.remove(); }, 0);
   svToast('CSV exported');
 }
+
+/* ---------------- CSV IMPORT ----------------
+   Each schema lists the fields a CSV may carry. Headers are matched
+   case-insensitively against the label and aliases (which include the
+   headers Export CSV writes), so an exported file can be re-imported. */
+function svImportSchemas(){
+  const PROJECT_STATUSES = ['On Track','At Risk','Delayed','Completed'];
+  const PIPELINE_STATUSES = ['Proposal Sent','In Discussion','Negotiation','Won','Lost','On Hold'];
+  const PIPELINE_TYPES = ['New Website Design','Website Development','Website Revamp','Other'];
+  const CLIENT_STATUSES = ['Active','Paused','Completed','Churned'];
+  const pick = (val, options, fallback)=> options.find(o=>o.toLowerCase()===String(val||'').trim().toLowerCase()) || fallback;
+  const health = (s)=> s==='Delayed' ? 'red' : s==='At Risk' ? 'amber' : 'green';
+  return {
+    projects: {
+      saveKeys: ['projects','team','commercials','revenue'],
+      fields: [
+        {key:'name', label:'Project', aliases:['project name','name'], required:true},
+        {key:'client', label:'Client', aliases:['client name']},
+        {key:'industry', label:'Industry'},
+        {key:'region', label:'Region'},
+        {key:'techStack', label:'Tech Stack'},
+        {key:'contacts', label:'Client Contacts', aliases:['client contact','contact emails','email'], type:'list'},
+        {key:'phase', label:'Phase'},
+        {key:'status', label:'Status'},
+        {key:'delayedBy', label:'Delay Source', aliases:['delayed by']},
+        {key:'startDate', label:'Start Date', type:'date'},
+        {key:'endDate', label:'End Date', type:'date'},
+        {key:'deliveryDate', label:'Delivery Date', type:'date'},
+        {key:'budget', label:'Contract Value', aliases:['budget'], type:'number'},
+        {key:'team', label:'Team', type:'list'},
+      ],
+      exists: (v)=> STATE.projects.some(p=>p.name.toLowerCase()===v.name.toLowerCase()),
+      add: (v)=>{
+        const phase = pick(v.phase, PHASES, PHASES[0]);
+        const status = pick(v.status, PROJECT_STATUSES, 'On Track');
+        const team = v.team.filter(n=>STATE.team.some(t=>t.name===n));
+        const p = normalizeProject({
+          id:uid('pj'), name:v.name, client:v.client||v.name, industry:v.industry, region:v.region,
+          techStack:v.techStack, clientContacts:v.contacts, phase, status, health:health(status),
+          delayedBy: pick(v.delayedBy, ['None','Client','Team','Third party'], 'None'),
+          startDate:v.startDate||new Date().toISOString().slice(0,10), endDate:v.endDate, deliveryDate:v.deliveryDate,
+          team, tasks:buildPhaseTasks(phase), notes:'', resources:[], credentials:[], files:[],
+        });
+        STATE.projects.push(p);
+        team.forEach(n=>{
+          const tm = STATE.team.find(t=>t.name===n);
+          if(tm && !(tm.projects||[]).includes(p.name)) tm.projects = (tm.projects||[]).concat([p.name]);
+        });
+        ensureCommercialFor(p.name, v.budget, 'AED');
+        ensureRevenueFor(p.name, v.budget, 'AED');
+      },
+    },
+    pipeline: {
+      saveKeys: ['pipeline'],
+      fields: [
+        {key:'clientName', label:'Client', aliases:['client name'], required:true},
+        {key:'industry', label:'Industry'},
+        {key:'projectType', label:'Project Type', aliases:['type']},
+        {key:'budgetQuoted', label:'Budget Quoted', aliases:['budget','budget quoted (aed)'], type:'number'},
+        {key:'proposalLink', label:'Proposal', aliases:['proposal link']},
+        {key:'liveSite', label:'Live Site', aliases:['current live site']},
+        {key:'mockupShared', label:'Mockup', aliases:['mockup shared'], type:'bool'},
+        {key:'designUrl', label:'Design URL', aliases:['mockup url','design / mockup url']},
+        {key:'status', label:'Status'},
+        {key:'remarks', label:'Remarks'},
+        {key:'date', label:'Date', type:'date'},
+      ],
+      exists: (v)=> STATE.pipeline.some(x=>String(x.clientName).toLowerCase()===v.clientName.toLowerCase() && (x.date||'')===(v.date||new Date().toISOString().slice(0,10))),
+      add: (v)=>{
+        const type = pick(v.projectType, PIPELINE_TYPES, v.projectType ? 'Other' : PIPELINE_TYPES[0]);
+        STATE.pipeline.push({
+          id:uid('pl'), clientName:v.clientName, industry:v.industry,
+          projectType:type, projectTypeOther: type==='Other' ? v.projectType : '',
+          budgetQuoted:v.budgetQuoted, proposalLink:svImportUrl(v.proposalLink), liveSite:svImportUrl(v.liveSite),
+          mockupShared:v.mockupShared, designUrl:svImportUrl(v.designUrl),
+          status: pick(v.status, PIPELINE_STATUSES, 'Proposal Sent'),
+          date: v.date || new Date().toISOString().slice(0,10), remarks:v.remarks,
+        });
+      },
+    },
+    team: {
+      saveKeys: ['team','projects'],
+      fields: [
+        {key:'name', label:'Name', aliases:['full name'], required:true},
+        {key:'title', label:'Title', aliases:['role','title / role']},
+        {key:'email', label:'Email'},
+        {key:'projects', label:'Projects', aliases:['assigned projects'], type:'list'},
+      ],
+      exists: (v)=> STATE.team.some(t=>t.name.toLowerCase()===v.name.toLowerCase() || (v.email && String(t.email).toLowerCase()===v.email.toLowerCase())),
+      add: (v)=>{
+        const projects = v.projects.filter(n=>STATE.projects.some(p=>p.name===n));
+        STATE.team.push({id:uid('tm'), name:v.name, title:v.title, email:v.email, projects});
+        syncProjectTeams(v.name, v.name, projects);
+      },
+    },
+    portfolio: {
+      saveKeys: ['portfolio'],
+      fields: [
+        {key:'project', label:'Project', required:true},
+        {key:'link', label:'Link', aliases:['live link']},
+        {key:'techStack', label:'Tech Stack'},
+        {key:'industry', label:'Industry'},
+        {key:'notes', label:'Notes'},
+      ],
+      exists: (v)=> STATE.portfolio.some(x=>String(x.project).toLowerCase()===v.project.toLowerCase()),
+      add: (v)=>{ STATE.portfolio.push({id:uid('pf'), project:v.project, link:svImportUrl(v.link), techStack:v.techStack, industry:v.industry, notes:v.notes}); },
+    },
+    marketing: {
+      saveKeys: ['marketing'],
+      fields: [
+        {key:'clientName', label:'Client Name', aliases:['client'], required:true},
+        {key:'project', label:'Project'},
+        {key:'link', label:'Project Link', aliases:['link']},
+        {key:'status', label:'Status'},
+      ],
+      exists: (v)=> STATE.marketing.some(x=>String(x.clientName).toLowerCase()===v.clientName.toLowerCase() && String(x.project||'')===v.project),
+      add: (v)=>{ STATE.marketing.push({id:uid('mk'), clientName:v.clientName, project:v.project, link:svImportUrl(v.link), status:pick(v.status, CLIENT_STATUSES, 'Active')}); },
+    },
+    maintenance: {
+      saveKeys: ['maintenance'],
+      fields: [
+        {key:'project', label:'Project', required:true},
+        {key:'link', label:'Link', aliases:['site link']},
+        {key:'status', label:'Status'},
+        {key:'reportLink', label:'Monthly Report Link', aliases:['report link','report']},
+      ],
+      exists: (v)=> STATE.maintenance.some(x=>String(x.project).toLowerCase()===v.project.toLowerCase()),
+      add: (v)=>{ STATE.maintenance.push({id:uid('mt'), project:v.project, link:svImportUrl(v.link), status:pick(v.status, CLIENT_STATUSES, 'Active'), reportLink:svImportUrl(v.reportLink)}); },
+    },
+    commercials: {
+      saveKeys: ['commercials','revenue'],
+      fields: [
+        {key:'project', label:'Project', required:true},
+        {key:'currency', label:'Currency'},
+        {key:'budget', label:'Budget', type:'number'},
+        {key:'invoiced', label:'Invoiced', type:'number'},
+        {key:'invoiceDate', label:'Invoice Date', type:'date'},
+        {key:'cost', label:'Cost', type:'number'},
+      ],
+      exists: (v)=> STATE.commercials.some(c=>c.project===v.project),
+      add: (v)=>{
+        const currency = pick(v.currency, ['AED','USD','EUR','GBP','INR'], 'AED');
+        STATE.commercials.push({project:v.project, currency, budget:v.budget, invoiced:v.invoiced, invoiceDate:v.invoiceDate, paid:0, cost:v.cost});
+        ensureRevenueFor(v.project, v.budget, currency);
+      },
+    },
+    revenue: {
+      saveKeys: ['revenue'],
+      fields: [
+        {key:'account', label:'Account', aliases:['client'], required:true},
+        {key:'project', label:'Project'},
+        {key:'totalValue', label:'Total Value', aliases:['total contract value','total contract value (aed)','total'], type:'number'},
+        {key:'currency', label:'Currency'},
+        {key:'date', label:'Date', type:'date'},
+      ],
+      exists: (v)=> STATE.revenue.some(r=>r.account===v.account || r.project===(v.project||v.account)),
+      add: (v)=>{
+        const rv = ensureRevenueFor(v.project||v.account, v.totalValue, pick(v.currency, ['AED','USD','EUR','GBP','INR'], 'AED'));
+        rv.account = v.account; rv.client = v.account;
+        if(v.date) rv.date = v.date;
+      },
+    },
+    credentials: {
+      saveKeys: ['projects'],
+      fields: [
+        {key:'project', label:'Project', required:true},
+        {key:'platform', label:'Platform', required:true},
+        {key:'loginUrl', label:'Login URL', aliases:['url']},
+        {key:'username', label:'Username'},
+        {key:'password', label:'Password'},
+        {key:'notes', label:'Notes'},
+      ],
+      validate: (v)=> STATE.projects.some(p=>p.name===v.project) ? null : `project "${v.project}" not found`,
+      exists: (v)=>{
+        const p = STATE.projects.find(x=>x.name===v.project);
+        return (p.credentials||[]).some(c=>c.platform===v.platform && c.username===v.username);
+      },
+      add: (v)=>{
+        const p = STATE.projects.find(x=>x.name===v.project);
+        if(!p.credentials) p.credentials = [];
+        p.credentials.push({id:uid('cr'), platform:v.platform, loginUrl:svImportUrl(v.loginUrl), username:v.username, password:v.password, notes:v.notes});
+      },
+    },
+  };
+}
+
+// Exported link cells contain display text like "View" rather than the URL — only keep real URLs.
+function svImportUrl(v){ return /^https?:\/\/\S+/i.test(String(v||'').trim()) ? String(v).trim() : ''; }
+
+function svParseCsv(text){
+  text = String(text||'').replace(/^﻿/, '');
+  const rows = [];
+  let row = [], cell = '', quoted = false;
+  for(let i=0;i<text.length;i++){
+    const ch = text[i];
+    if(quoted){
+      if(ch==='"' && text[i+1]==='"'){ cell += '"'; i++; }
+      else if(ch==='"') quoted = false;
+      else cell += ch;
+    } else if(ch==='"') quoted = true;
+    else if(ch===','){ row.push(cell); cell = ''; }
+    else if(ch==='\n' || ch==='\r'){
+      if(ch==='\r' && text[i+1]==='\n') i++;
+      row.push(cell); rows.push(row); row = []; cell = '';
+    } else cell += ch;
+  }
+  if(cell!=='' || row.length){ row.push(cell); rows.push(row); }
+  return rows.filter(r=>r.some(c=>c.trim()!==''));
+}
+
+function svImportValue(field, raw){
+  const s = String(raw==null?'':raw).trim();
+  if(field.type==='number'){
+    const n = Number(s.replace(/[^0-9.\-]/g,''));
+    return isNaN(n) ? 0 : n;
+  }
+  if(field.type==='bool') return /^(yes|y|true|1|✓|shared)$/i.test(s) || /^https?:\/\//i.test(s);
+  if(field.type==='list') return s ? s.split(/[,;]/).map(x=>x.trim()).filter(Boolean) : [];
+  if(field.type==='date'){
+    if(!s || s==='—') return '';
+    if(/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0,10);
+    const m = s.match(/^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{4})$/); // dd-mm-yyyy, the app's display format
+    if(m) return `${m[3]}-${m[2].padStart(2,'0')}-${m[1].padStart(2,'0')}`;
+    const d = new Date(s);
+    return isNaN(d) ? '' : d.toISOString().slice(0,10);
+  }
+  return s==='—' ? '' : s;
+}
+
+function openImportCsv(module){
+  const schema = svImportSchemas()[module];
+  if(!schema) return;
+  const modal = document.getElementById('form-modal');
+  modal.innerHTML = `
+    <h3>Import ${svEscape(VIEW_META[module] ? VIEW_META[module].title : module)} from CSV</h3>
+    <div class="sv-form-body" style="font-size:12.5px;color:var(--text-mid);">
+      <p style="margin:0 0 10px;">The first row must be column headers. Recognised columns:</p>
+      <p style="margin:0 0 10px;">${schema.fields.map(f=>`<span class="badge" style="margin:0 4px 4px 0;display:inline-block;">${svEscape(f.label)}${f.required?' *':''}</span>`).join('')}</p>
+      <p style="margin:0 0 6px;color:var(--text-low);">Other columns are ignored. Rows that already exist or miss a required (*) column are skipped. Separate multiple values in list columns with commas.</p>
+    </div>
+    <div class="actions">
+      <button class="btn-ghost" type="button" onclick="svDownloadImportTemplate('${module}')">⬇ Template</button>
+      <button class="btn-ghost" type="button" onclick="closeFormModal()">Cancel</button>
+      <button class="btn-primary" type="button" onclick="svPickImportFile('${module}')">Choose CSV file</button>
+    </div>
+  `;
+  document.getElementById('form-modal-overlay').classList.add('active');
+}
+
+function svDownloadImportTemplate(module){
+  const schema = svImportSchemas()[module];
+  const csv = schema.fields.map(f=>'"' + f.label + '"').join(',') + '\r\n';
+  const blob = new Blob(['﻿'+csv], {type:'text/csv;charset=utf-8;'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'sv-' + module + '-import-template.csv';
+  document.body.appendChild(a); a.click();
+  setTimeout(()=>{ URL.revokeObjectURL(a.href); a.remove(); }, 0);
+}
+
+function svPickImportFile(module){
+  const input = document.createElement('input');
+  input.type = 'file'; input.accept = '.csv,text/csv';
+  input.onchange = async ()=>{
+    const f = input.files && input.files[0];
+    if(!f) return;
+    try{
+      await svImportCsvText(module, await f.text());
+    }catch(e){
+      svToast((e && e.message) || 'Could not import that file', 'error');
+    }
+  };
+  input.click();
+}
+
+async function svImportCsvText(module, text){
+  const schema = svImportSchemas()[module];
+  const rows = svParseCsv(text);
+  if(rows.length<2){ svToast('The file has no data rows', 'error'); return; }
+  const norm = (s)=> String(s||'').toLowerCase().replace(/\(.*?\)/g,'').replace(/[^a-z0-9]/g,'');
+  const headers = rows[0].map(norm);
+  const colFor = {};
+  schema.fields.forEach(f=>{
+    const names = [f.label, f.key].concat(f.aliases||[]).map(norm);
+    const idx = headers.findIndex(h=>names.includes(h));
+    if(idx>=0) colFor[f.key] = idx;
+  });
+  const missing = schema.fields.filter(f=>f.required && colFor[f.key]==null);
+  if(missing.length){
+    svToast('Missing required column: ' + missing.map(f=>f.label).join(', '), 'error');
+    return;
+  }
+  let added = 0;
+  const skipped = [];
+  rows.slice(1).forEach((r, i)=>{
+    const v = {};
+    schema.fields.forEach(f=>{ v[f.key] = svImportValue(f, colFor[f.key]!=null ? r[colFor[f.key]] : ''); });
+    const lineNo = i + 2;
+    const blank = schema.fields.find(f=>f.required && !v[f.key]);
+    if(blank){ skipped.push(`row ${lineNo}: no ${blank.label}`); return; }
+    const err = schema.validate ? schema.validate(v) : null;
+    if(err){ skipped.push(`row ${lineNo}: ${err}`); return; }
+    if(schema.exists(v)){ skipped.push(`row ${lineNo}: already exists`); return; }
+    schema.add(v);
+    added++;
+  });
+  if(added){
+    await svSave(schema.saveKeys, null, `Imported ${added} ${module} record${added===1?'':'s'} from CSV`);
+    renderModule(module);
+  }
+  const msg = `Imported ${added} row${added===1?'':'s'}` + (skipped.length ? `, skipped ${skipped.length}` : '');
+  svToast(msg, added ? 'ok' : 'error');
+  if(!skipped.length){ closeFormModal(); return; }
+  document.getElementById('form-modal').innerHTML = `
+    <h3>${svEscape(msg)}</h3>
+    <div class="sv-form-body" style="font-size:12.5px;color:var(--text-mid);">
+      ${skipped.map(s=>`<div style="padding:3px 0;">${svEscape(s)}</div>`).join('')}
+    </div>
+    <div class="actions"><button class="btn-primary" type="button" onclick="closeFormModal()">Done</button></div>
+  `;
+}
+window.openImportCsv = openImportCsv;
+window.svDownloadImportTemplate = svDownloadImportTemplate;
+window.svPickImportFile = svPickImportFile;
 
 /* ---------------- ADMIN: USER MANAGEMENT ---------------- */
 async function openUsersManager(){
