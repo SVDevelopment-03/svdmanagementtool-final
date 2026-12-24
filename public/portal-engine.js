@@ -283,20 +283,105 @@ async function loadData(){
 }
 
 async function saveRevenueTargets(){
-  try{ await window.storage.set('svops:revenueTargets', JSON.stringify(STATE.revenueTargets), true); }catch(e){}
+  try{
+    const res = await window.storage.set('svops:revenueTargets', JSON.stringify(STATE.revenueTargets), true);
+    svHandleSaveResult('revenueTargets', res);
+  }catch(e){}
 }
+
+/* ---------------- SYNC SAFETY ----------------
+   Saves are merged with the server copy (see portal-runtime.js). When the merge
+   brought in other people's changes, adopt them so this tab is up to date. */
+function svOverlayOpen(){
+  const a = document.activeElement;
+  if(a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) return true; // user is typing
+  return ['form-modal-overlay','drilldown-overlay'].some(id=>{
+    const el = document.getElementById(id);
+    return el && el.classList.contains('active');
+  });
+}
+function svAdopt(key, value){
+  let parsed;
+  try{ parsed = JSON.parse(value); }catch(e){ return false; }
+  if(key==='revenueTargets'){
+    if(!parsed || typeof parsed!=='object' || Array.isArray(parsed)) return false;
+  } else if(!Array.isArray(parsed)) return false;
+  if(JSON.stringify(STATE[key])===JSON.stringify(parsed)) return false;
+  STATE[key] = parsed;
+  if(key==='projects'){
+    STATE.projects = STATE.projects.map(normalizeProject);
+    STATE.projects.forEach(p=>recalcProjectPhase(p));
+  }
+  return true;
+}
+function svRerenderIfIdle(){
+  if(!svOverlayOpen() && STATE.activeView) renderModule(STATE.activeView);
+}
+function svShowSessionBanner(){
+  if(document.getElementById('sv-session-banner')) return;
+  const bar = document.createElement('div');
+  bar.id = 'sv-session-banner';
+  bar.setAttribute('role','alert');
+  bar.style.cssText = 'position:fixed;left:50%;top:12px;transform:translateX(-50%);z-index:10000;background:#b42318;color:#fff;padding:10px 16px;border-radius:8px;box-shadow:0 6px 20px rgba(0,0,0,.25);font-size:13px;display:flex;gap:12px;align-items:center;max-width:92vw;';
+  bar.innerHTML = '<span>Your session has expired. Changes are kept on this computer and will be merged when you sign in again.</span>';
+  const btn = document.createElement('button');
+  btn.textContent = 'Sign in again';
+  btn.style.cssText = 'background:#fff;color:#b42318;border:0;border-radius:6px;padding:6px 12px;font-weight:600;cursor:pointer;white-space:nowrap;';
+  btn.onclick = ()=>{ try{ window.SVApi.logout(); }catch(e){} location.reload(); };
+  bar.appendChild(btn);
+  document.body.appendChild(bar);
+}
+window.addEventListener('sv:session-expired', svShowSessionBanner);
+
 let SV_OFFLINE_WARNED = false;
+function svHandleSaveResult(key, res){
+  if(!res) return;
+  if(res.expired){
+    svShowSessionBanner();
+  } else if(res.rejected){
+    if(typeof svToast==='function') svToast('Not saved: ' + res.error, 'error');
+    if(res.merged && svAdopt(key, res.merged)) svRerenderIfIdle();
+  } else if(res.error){
+    if(!SV_OFFLINE_WARNED && typeof svToast==='function'){
+      SV_OFFLINE_WARNED = true;
+      svToast('Could not reach the server — your change is kept on this computer and will be merged when the connection is back.', 'error');
+    }
+  } else {
+    SV_OFFLINE_WARNED = false;
+    if(res.merged && svAdopt(key, res.merged)) svRerenderIfIdle();
+  }
+}
+
+// Pull the latest server data when the tab comes back into view (and every few
+// minutes), so a tab left open for days does not keep showing an old list.
+const SV_SYNC_KEYS = ['team','projects','commercials','revenue','pipeline','portfolio','marketing','maintenance','revenueTargets'];
+let SV_LAST_REFRESH = Date.now();
+let SV_REFRESHING = false;
+async function svRefreshFromServer(force){
+  if(SV_REFRESHING || svOverlayOpen()) return;
+  if(!force && Date.now() - SV_LAST_REFRESH < 60*1000) return;
+  if(!window.SVApi || window.SVApi.isLocal()) return;
+  SV_REFRESHING = true;
+  let changed = false;
+  try{
+    for(const k of SV_SYNC_KEYS){
+      let res;
+      try{ res = await window.storage.get('svops:'+k, true); }catch(e){ continue; }
+      if(!res || res.stale) continue;
+      if(svAdopt(k, res.value)) changed = true;
+    }
+    SV_LAST_REFRESH = Date.now();
+  } finally { SV_REFRESHING = false; }
+  if(changed) svRerenderIfIdle();
+}
+document.addEventListener('visibilitychange', ()=>{ if(document.visibilityState==='visible') svRefreshFromServer(false); });
+window.addEventListener('focus', ()=>svRefreshFromServer(false));
+setInterval(()=>{ if(document.visibilityState==='visible') svRefreshFromServer(true); }, 3*60*1000);
+
 async function saveData(key, logInfo){
   try{
     const res = await window.storage.set('svops:'+key, JSON.stringify(STATE[key]), true);
-    if(res && res.error){
-      if(!SV_OFFLINE_WARNED && typeof svToast==='function'){
-        SV_OFFLINE_WARNED = true;
-        svToast('Server unreachable — saved locally and will sync on next sign-in.', 'error');
-      }
-    } else {
-      SV_OFFLINE_WARNED = false;
-    }
+    svHandleSaveResult(key, res);
     try {
       if (window.SVApi && typeof window.SVApi.recordActivity === 'function') {
         const action = (logInfo && logInfo.action) || 'save';
